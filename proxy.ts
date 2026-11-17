@@ -1,7 +1,9 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { SITE_AUTH_COOKIE, isSiteAuthEnabled, isValidAccessToken } from '@/lib/auth/siteAuth';
 
-const PUBLIC_PATHS = ['/login', '/api/auth/login', '/api/auth/logout'];
+// /api/portal-sync is Portal Publisher's data-free "sync now" ping; the portal-sync service
+// verifies its HMAC signature, so it must stay reachable when the site password is on.
+const PUBLIC_PATHS = ['/login', '/api/auth/login', '/api/auth/logout', '/api/portal-sync'];
 
 export async function proxy(request: NextRequest) {
   if (!isSiteAuthEnabled()) return NextResponse.next();

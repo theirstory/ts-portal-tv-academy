@@ -42,6 +42,8 @@ json/interviews/
 
 # local weaviate data snapshot
 weaviate-data.tar.gz
+# portal-sync local state (see docs/PORTAL_SYNC.md)
+json/.portal-sync/
 
 
 # TypeScript build cache
