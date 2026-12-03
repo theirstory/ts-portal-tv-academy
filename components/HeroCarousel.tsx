@@ -13,6 +13,9 @@ import { durationFormatHandler } from '@/app/utils/util';
 
 const AUTOPLAY_MS = 5000;
 
+// Interviews shown first in the carousel, in this order (exact title, case-insensitive).
+const PINNED_FIRST = ['dan pasternack interview', 'michael rosen interview'];
+
 type FeaturedStory = WeaviateGenericObject<Testimonies, any>;
 
 const muxThumbUrl = (videoUrl: string | null | undefined, width = 1280, height = 720): string | null => {
@@ -239,7 +242,15 @@ const Slide = ({ story, visible }: SlideProps) => {
 };
 
 export const HeroCarousel = ({ stories }: { stories: FeaturedStory[] }) => {
-  const slides = useMemo(() => stories, [stories]);
+  const slides = useMemo(() => {
+    const rank = (s: FeaturedStory) => {
+      const title = (s.properties.interview_title || '').trim().toLowerCase();
+      const i = PINNED_FIRST.indexOf(title);
+      return i === -1 ? PINNED_FIRST.length : i;
+    };
+    // Array.prototype.sort is stable, so non-pinned stories keep their order.
+    return [...stories].sort((a, b) => rank(a) - rank(b));
+  }, [stories]);
   const [index, setIndex] = useState(0);
   const [paused, setPaused] = useState(false);
 
