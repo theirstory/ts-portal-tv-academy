@@ -23,14 +23,17 @@
  */
 
 import Anthropic from '@anthropic-ai/sdk';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 type WordEntry = { text: string; start: number; end: number };
 type ParagraphEntry = { index: number; speaker: string; firstWord: number; lastWord: number; text: string };
 type ClaudeEntity = { name: string; label: string; aliases?: string[] };
 type Occurrence = {
+  /** Canonical entity name: every variant of one entity shares it, so the UI groups them. */
   text: string;
+  /** The words as transcribed at this position ("show foundation"), used for highlighting. */
+  surface: string;
   label: string;
   start_time: number;
   end_time: number;
@@ -325,6 +328,151 @@ async function mapWithConcurrency<T, R>(items: T[], limit: number, fn: (item: T,
   return results;
 }
 
+/* -------------------------------------------------------- consolidation */
+
+const CONSOLIDATE_SYSTEM_PROMPT = `You clean up the entity index of one oral history interview for a research archive.
+
+The entities were extracted from the transcript in separate windows, so one real-world entity often
+appears several times under different names: a short and a long form ("Shoah Foundation",
+"USC Shoah Foundation", "Steven Spielberg Shoah Foundation"), different casing, or speech-to-text
+errors ("show foundation" for "Shoah Foundation").
+
+Group the entities that refer to the SAME real-world entity, and give each group one canonical name.
+
+Rules:
+- Only merge when you are confident they are the same entity. Different people who share a surname,
+  or a parent organization and its distinct sub-unit, stay separate.
+- The canonical name is the fullest correct, properly capitalized form (fix obvious transcription
+  errors in it). If a name from "Reference names" denotes the same entity, use that name exactly:
+  it is the correct spelling (the interviewees' names come from the interview titles), and reusing
+  it keeps the index consistent across interviews.
+- Every input entity must appear in exactly one group's "members", spelled exactly as given.
+- "label" is the label the group should carry (one of the input labels).
+
+Respond with a JSON array only, no prose, no markdown fence:
+[{"name": "<canonical name>", "label": "<label>", "members": ["<input name>", ...]}]`;
+
+async function loadCollectionNames(options: Options, excludeUuid: string): Promise<string[]> {
+  const names = new Set<string>();
+
+  // Interviewees, spelled correctly in the interview titles ("Dan Pasternack Interview").
+  const titles = await graphql<{ Get: { Testimonies: { interview_title?: string }[] } }>(
+    '{Get{Testimonies(limit: 500){interview_title}}}',
+  );
+  for (const row of titles.Get.Testimonies ?? []) {
+    const match = String(row.interview_title ?? '').match(/^(.+?)\s+interview$/i);
+    if (match) names.add(`${match[1].trim()} (person, interviewee)`);
+  }
+
+  let files: string[] = [];
+  try {
+    files = await readdir(options.cacheDir);
+  } catch {
+    return [];
+  }
+
+  for (const file of files) {
+    if (!file.endsWith('.json') || file === `${excludeUuid}.json`) continue;
+    try {
+      const parsed = JSON.parse(await readFile(join(options.cacheDir, file), 'utf8'));
+      for (const entity of parsed?.canonical ?? []) {
+        if (typeof entity?.name === 'string' && typeof entity?.label === 'string') {
+          names.add(`${entity.name} (${entity.label})`);
+        }
+      }
+    } catch {
+      // Unreadable cache file: skip it.
+    }
+  }
+
+  return [...names].sort();
+}
+
+/**
+ * Merge entities that name the same thing under different forms. Aliases of every
+ * member move to the merged entity, so all of its mentions get the canonical name.
+ */
+async function consolidateEntities(
+  client: Anthropic,
+  model: string,
+  entities: ClaudeEntity[],
+  collectionNames: string[],
+): Promise<{ entities: ClaudeEntity[]; inputTokens: number; outputTokens: number }> {
+  if (entities.length < 2) return { entities, inputTokens: 0, outputTokens: 0 };
+
+  const entityLines = entities
+    .map((entity) => {
+      const aliases = (entity.aliases ?? []).filter((alias) => alias !== entity.name);
+      return `- ${entity.name} [${entity.label}]${aliases.length ? ` (also: ${aliases.join('; ')})` : ''}`;
+    })
+    .join('\n');
+
+  const response = await client.messages.create({
+    model,
+    max_tokens: MAX_TOKENS,
+    system: CONSOLIDATE_SYSTEM_PROMPT,
+    messages: [
+      {
+        role: 'user',
+        content: `Reference names:\n${
+          collectionNames.length ? collectionNames.map((name) => `- ${name}`).join('\n') : '(none yet)'
+        }\n\nEntities in this interview:\n${entityLines}\n\nReturn the JSON array of groups.`,
+      },
+    ],
+  });
+
+  const text = response.content
+    .filter((block): block is Anthropic.TextBlock => block.type === 'text')
+    .map((block) => block.text)
+    .join('');
+  const usage = { inputTokens: response.usage?.input_tokens ?? 0, outputTokens: response.usage?.output_tokens ?? 0 };
+
+  let groups: { name: string; label: string; members: string[] }[] = [];
+  try {
+    const start = text.indexOf('[');
+    const end = text.lastIndexOf(']');
+    const parsed = start >= 0 && end > start ? JSON.parse(text.slice(start, end + 1)) : [];
+    groups = (Array.isArray(parsed) ? parsed : []).filter(
+      (group) => group && typeof group.name === 'string' && typeof group.label === 'string' && Array.isArray(group.members),
+    );
+  } catch {
+    groups = [];
+  }
+
+  if (groups.length === 0) {
+    console.warn('    consolidation returned nothing usable; keeping entities unmerged');
+    return { entities, ...usage };
+  }
+
+  const byName = new Map(entities.map((entity) => [entity.name, entity]));
+  const used = new Set<string>();
+  const merged: ClaudeEntity[] = [];
+
+  for (const group of groups) {
+    const members = group.members.map((member: unknown) => byName.get(String(member))).filter(Boolean) as ClaudeEntity[];
+    const fresh = members.filter((member) => !used.has(member.name));
+    if (fresh.length === 0) continue;
+    fresh.forEach((member) => used.add(member.name));
+
+    const memberLabels = new Set(fresh.map((member) => member.label));
+    const label = memberLabels.has(group.label.trim().toLowerCase()) ? group.label.trim().toLowerCase() : fresh[0].label;
+    const aliases = new Set<string>();
+    for (const member of fresh) {
+      aliases.add(member.name);
+      (member.aliases ?? []).forEach((alias) => aliases.add(alias));
+    }
+
+    merged.push({ name: group.name.trim(), label, aliases: [...aliases] });
+  }
+
+  // Anything the model left out stays as it was.
+  for (const entity of entities) {
+    if (!used.has(entity.name)) merged.push(entity);
+  }
+
+  return { entities: merged, ...usage };
+}
+
 /* ------------------------------------------------------------ matching */
 
 function mergeEntities(batches: ClaudeEntity[][], allowedLabels: Set<string>): ClaudeEntity[] {
@@ -387,6 +535,28 @@ function locateOccurrences(entities: ClaudeEntity[], words: WordEntry[]): Occurr
     }
   }
 
+  // A one-word form ("Dan", "David") that belongs to more than one entity can't be told apart in
+  // the transcript, so it's dropped rather than every "Dan" being tagged as one particular Dan.
+  const singleWordOwners = new Map<string, Set<string>>();
+  for (const form of forms) {
+    if (form.tokens.length !== 1) continue;
+    const owners = singleWordOwners.get(form.tokens[0].toLowerCase()) ?? new Set<string>();
+    owners.add(form.display);
+    singleWordOwners.set(form.tokens[0].toLowerCase(), owners);
+  }
+  // Also ambiguous: a first name shared with a multi-word name of another entity.
+  for (const form of forms) {
+    if (form.tokens.length < 2) continue;
+    const owners = singleWordOwners.get(form.tokens[0].toLowerCase());
+    if (owners) owners.add(form.display);
+  }
+  for (let i = forms.length - 1; i >= 0; i--) {
+    const form = forms[i];
+    if (form.tokens.length === 1 && (singleWordOwners.get(form.tokens[0].toLowerCase())?.size ?? 0) > 1) {
+      forms.splice(i, 1);
+    }
+  }
+
   forms.sort((a, b) => b.tokens.length - a.tokens.length);
 
   const claimed = new Uint8Array(words.length);
@@ -419,7 +589,8 @@ function locateOccurrences(entities: ClaudeEntity[], words: WordEntry[]): Occurr
       for (let j = 0; j < width; j++) claimed[i + j] = 1;
 
       occurrences.push({
-        text: words
+        text: form.display,
+        surface: words
           .slice(i, i + width)
           .map((word) => word.text)
           .join(' ')
@@ -452,11 +623,21 @@ async function readCache(options: Options, uuid: string): Promise<ClaudeEntity[]
   }
 }
 
-async function writeCache(options: Options, uuid: string, title: string, entities: ClaudeEntity[]): Promise<void> {
+async function writeCache(
+  options: Options,
+  uuid: string,
+  title: string,
+  entities: ClaudeEntity[],
+  canonical: ClaudeEntity[],
+): Promise<void> {
   await mkdir(options.cacheDir, { recursive: true });
   await writeFile(
     join(options.cacheDir, `${uuid}.json`),
-    JSON.stringify({ uuid, title, model: options.model, extractedAt: new Date().toISOString(), entities }, null, 2),
+    JSON.stringify(
+      { uuid, title, model: options.model, extractedAt: new Date().toISOString(), entities, canonical },
+      null,
+      2,
+    ),
   );
 }
 
@@ -571,8 +752,22 @@ async function run() {
       });
 
       entities = mergeEntities(batches, new Set(allowedLabels));
-      await writeCache(options, testimony.uuid, testimony.title, entities);
     }
+
+    const rawCount = entities.length;
+    const consolidated = await consolidateEntities(
+      client,
+      options.model,
+      entities,
+      await loadCollectionNames(options, testimony.uuid),
+    );
+    totalInputTokens += consolidated.inputTokens;
+    totalOutputTokens += consolidated.outputTokens;
+    // The raw list stays in the cache, so consolidation can be redone with --from-cache.
+    await writeCache(options, testimony.uuid, testimony.title, entities, consolidated.entities);
+    entities = consolidated.entities;
+    console.log(`\n    consolidated ${rawCount} -> ${entities.length} entities`);
+
     const occurrences = locateOccurrences(entities, words);
     const labels = [...new Set(occurrences.map((occurrence) => occurrence.label))];
 
@@ -592,6 +787,15 @@ async function run() {
     );
 
     if (options.dryRun) {
+      const seenForms = new Map<string, Set<string>>();
+      for (const occurrence of occurrences) {
+        const forms = seenForms.get(occurrence.text) ?? new Set<string>();
+        forms.add(occurrence.surface);
+        seenForms.set(occurrence.text, forms);
+      }
+      for (const [name, forms] of seenForms) {
+        if (forms.size > 1 || !forms.has(name)) console.log(`    merged: ${name} <- ${[...forms].join(' | ')}`);
+      }
       console.log(
         `    sample: ${entities
           .slice(0, 12)
@@ -615,14 +819,27 @@ async function run() {
       );
 
       await patchObject('Chunks', chunk.uuid, {
-        ner_data: chunkOccurrences.map(({ text, label, start_time, end_time }) => ({
+        ner_data: chunkOccurrences.map(({ text, surface, label, start_time, end_time }) => ({
           text,
+          surface,
           label,
           start_time,
           end_time,
         })),
-        ner_labels: [...new Set(chunkOccurrences.map((occurrence) => occurrence.label))],
-        ner_text: chunkOccurrences.map((occurrence) => occurrence.text),
+        // Canonical names (cross-collection lookups) and the transcribed forms (highlighting),
+        // with ner_labels index-aligned to ner_text as SearchTableRow expects.
+        ...(() => {
+          const pairs = new Map<string, { text: string; label: string }>();
+          for (const occurrence of chunkOccurrences) {
+            for (const text of [occurrence.text, occurrence.surface]) {
+              pairs.set(`${text.toLowerCase()}|${occurrence.label}`, { text, label: occurrence.label });
+            }
+          }
+          return {
+            ner_text: [...pairs.values()].map((pair) => pair.text),
+            ner_labels: [...pairs.values()].map((pair) => pair.label),
+          };
+        })(),
       });
       patchedChunks++;
     }

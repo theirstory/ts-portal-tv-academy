@@ -34,7 +34,10 @@ import { formatTime } from '@/app/utils/util';
 type HighlightPart = string | { highlight: true; text: string };
 
 interface NerDataItem {
+  /** Canonical entity name. */
   text: string;
+  /** The words as transcribed, when they differ from the canonical name (Claude extraction). */
+  surface?: string;
   label: string;
   start_time: number;
   end_time: number;
@@ -293,10 +296,21 @@ export const NerEntityModal: React.FC<NerEntityModalProps> = ({
         text: ner.text,
         start_time: ner.start_time,
         end_time: ner.end_time,
-        ...getContextAroundTime(allWords, ner.start_time, ner.end_time, ner.text),
+        ...getContextAroundTime(allWords, ner.start_time, ner.end_time, ner.surface || ner.text),
       }),
     );
   }, [allWords, entityLabel, entityText, storyHubPage?.properties.ner_data]);
+
+  // Every way this entity is written in the current transcript, for highlighting other recordings' snippets.
+  const entityForms = useMemo(() => {
+    const forms = new Set<string>([entityText]);
+    for (const ner of normalizeNerData((storyHubPage?.properties?.ner_data as unknown[]) ?? [])) {
+      if (ner.text.toLowerCase() === entityText.toLowerCase() && ner.label === entityLabel && ner.surface) {
+        forms.add(ner.surface);
+      }
+    }
+    return [...forms];
+  }, [entityText, entityLabel, storyHubPage?.properties?.ner_data]);
 
   // Load collection data, total mention count, and recording count when modal opens
   // Use high limit so "In the project" reflects most matches available in one query (Weaviate max 10k per query)
@@ -327,17 +341,20 @@ export const NerEntityModal: React.FC<NerEntityModalProps> = ({
 
   const createSimpleContext = (
     transcription: string,
-    entityText: string,
+    entityForms: string[],
     window: number = COLLAPSED_CHAR_WINDOW,
   ): { text: string; highlightedParts: HighlightPart[] } | null => {
     const source = transcription;
-    const entityRegex = buildEntityRegex(entityText);
-    const match = entityRegex.exec(source);
+    let match: RegExpExecArray | null = null;
+    for (const form of entityForms) {
+      match = buildEntityRegex(form).exec(source);
+      if (match) break;
+    }
     const matchStart = match?.index ?? -1;
 
-    if (matchStart === -1) return null;
+    if (!match || matchStart === -1) return null;
 
-    const matchText = match?.[0] ?? entityText;
+    const matchText = match[0];
     const matchEnd = matchStart + matchText.length;
     const start = Math.max(0, matchStart - window);
     const end = Math.min(source.length, matchEnd + window);
@@ -759,12 +776,12 @@ export const NerEntityModal: React.FC<NerEntityModalProps> = ({
                               const transcription = occurrence.properties.transcription || '';
                               const collapsedContext = createSimpleContext(
                                 transcription,
-                                entityText,
+                                entityForms,
                                 COLLAPSED_CHAR_WINDOW,
                               );
                               const expandedContext = createSimpleContext(
                                 transcription,
-                                entityText,
+                                entityForms,
                                 EXPANDED_CHAR_WINDOW,
                               );
 
