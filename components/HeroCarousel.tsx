@@ -14,7 +14,11 @@ import { durationFormatHandler } from '@/app/utils/util';
 const AUTOPLAY_MS = 5000;
 
 // Interviews shown first in the carousel, in this order (exact title, case-insensitive).
-const PINNED_FIRST = ['dan pasternack interview', 'michael rosen interview'];
+const PINNED_FIRST = [
+  'the interviews 25th anniversary red carpet stephen j. abramson',
+  'dan pasternack interview',
+  'michael rosen interview',
+];
 
 type FeaturedStory = WeaviateGenericObject<Testimonies, any>;
 
